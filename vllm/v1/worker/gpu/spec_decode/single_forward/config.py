@@ -8,6 +8,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticChannelSym,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
 
 if TYPE_CHECKING:
@@ -125,10 +126,13 @@ def resolve_draft_temperature_scales(
 
 
 def _fp8_draft_heads_default() -> bool:
-    """FP8 draft heads unless asked otherwise: on CUDA, and on gfx950 (MI355X),
-    where they decode faster."""
+    """FP8 draft heads unless asked otherwise: on CUDA GPUs with FP8 hardware,
+    and on gfx950 (MI355X), where they decode faster."""
     if current_platform.is_cuda():
-        return True
+        # The FP8 draft-head kernels (scaled_mm and FP8 triton dots) need
+        # native FP8 tensor cores
+        cap = current_platform.get_device_capability()
+        return cap is not None and cap >= DeviceCapability(8, 9)
     if current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx950
 

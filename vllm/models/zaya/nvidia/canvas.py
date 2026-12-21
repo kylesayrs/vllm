@@ -11,12 +11,16 @@ from torch import nn
 from transformers.models.zaya.configuration_zaya import ZayaConfig
 
 from vllm import _custom_ops as ops
-from vllm.model_executor.kernels.linear import init_fp8_linear_kernel
+from vllm.model_executor.kernels.linear import (
+    TorchW8A16Fp8LinearKernel,
+    init_fp8_linear_kernel,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
     kFp8StaticChannelSym,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
 
 from .common import _LAUNCH_PDL, _PDL
@@ -382,6 +386,17 @@ class _Fp8Rows(nn.Module):
         self._out_dtype = weight.dtype
         self._n, self._k = fp8.shape
         self.input_scale = None
+        # Marlin (the fallback kernel on GPUs without FP8 hardware) expects a
+        # LinearBase layer; this module holds the (K, N) weight itself, so
+        # dequantize-and-GEMM instead
+        cap = current_platform.get_device_capability()
+        force_kernel = (
+            TorchW8A16Fp8LinearKernel
+            if current_platform.is_cuda()
+            and (cap is None or cap < DeviceCapability(8, 9))
+            else None
+        )
+        self.processed_weight_dims = (0, 1)
         self.kernel = init_fp8_linear_kernel(
             activation_quant_key=kFp8DynamicTokenSym,
             weight_quant_key=kFp8StaticChannelSym,
@@ -389,6 +404,7 @@ class _Fp8Rows(nn.Module):
             input_dtype=weight.dtype,
             out_dtype=weight.dtype,
             module_name=self.__class__.__name__,
+            force_kernel=force_kernel,
         )
         self.kernel.process_weights_after_loading(self)
         self._fi_fp8_shape_ok = (
