@@ -831,6 +831,12 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 loaded.add(f"{layer}.mlp.megamoe.{param}")
 
         cca_shards = ("q_proj", "k_proj", "v_proj_current", "v_proj_delayed")
+        # `experts.<i>.{gate,up,down}_proj` names map to these FusedMoE shards
+        _PER_EXPERT_SHARDS = {
+            "gate_proj": "w1",
+            "up_proj": "w3",
+            "down_proj": "w2",
+        }
         for name, weight in weights:
             if name.startswith("diffusion_"):
                 if self.single_forward:
@@ -845,12 +851,26 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 param.weight_loader(param, weight, cca_shards.index(shard))
                 loaded.add(f"{cca}.proj.{leaf}")
                 continue
-            # Experts are stacked: `experts.{gate_up,down}_proj[.<quant param>]`
+            # Experts are stacked: `experts.{gate_up,down}_proj[.<quant param>]`,
+            # or one `experts.<i>.{gate,up,down}_proj[.<quant param>]` per
+            # expert (the compressed-tensors per-expert naming)
             prefix, is_expert, suffix = name.partition(".mlp.experts.")
             proj, _, param_name = suffix.partition(".")
             experts = f"{prefix}.mlp.experts.routed_experts"
             param_name = param_name or "weight"
-            if is_expert and proj == "gate_up_proj":
+            if is_expert and proj.isdigit():
+                expert_id, proj = int(proj), param_name.partition(".")[0]
+                param_name = param_name.partition(".")[2] or "weight"
+                shard = _PER_EXPERT_SHARDS[proj]
+                dest = "w13" if proj != "down_proj" else "w2"
+                param = params[f"{experts}.{dest}_{param_name}"]
+                param.weight_loader(
+                    param, weight, name, shard_id=shard, expert_id=expert_id
+                )
+                loaded.add(f"{experts}.{dest}_{param_name}")
+                if param_name == "weight":
+                    load_megamoe(prefix, param_name, weight, shard)
+            elif is_expert and proj == "gate_up_proj":
                 gate, up = weight.chunk(2, dim=1)
                 load_expert(f"{experts}.w13_{param_name}", gate, "w1")
                 load_expert(f"{experts}.w13_{param_name}", up, "w3")
